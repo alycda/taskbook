@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use crossterm::event::{self, KeyEvent};
 
+use crate::config::SupabaseConfig;
 use crate::error::{Result, TaskbookError};
+use crate::supabase::realtime::{self, RemoteChange, Subscription};
 
 /// Terminal events
 #[derive(Debug)]
@@ -20,6 +22,8 @@ pub enum Event {
     Tick,
     /// Remote data changed (received via SSE)
     DataChanged { archived: bool },
+    /// One row changed remotely (Supabase Realtime), already decrypted
+    Remote(RemoteChange),
 }
 
 /// Global flag to pause event polling (used when launching external editor)
@@ -51,6 +55,8 @@ pub struct EventHandler {
     handler: thread::JoinHandle<()>,
     #[allow(dead_code)]
     sse_handler: Option<thread::JoinHandle<()>>,
+    #[allow(dead_code)]
+    realtime: Option<Subscription>,
 }
 
 impl EventHandler {
@@ -63,6 +69,7 @@ impl EventHandler {
             receiver,
             handler,
             sse_handler: None,
+            realtime: None,
         }
     }
 
@@ -76,7 +83,24 @@ impl EventHandler {
             receiver,
             handler,
             sse_handler: Some(sse_handler),
+            realtime: None,
         }
+    }
+
+    /// Create an event handler fed by a Supabase Realtime subscription.
+    pub fn new_with_supabase(tick_rate: u64, cfg: &SupabaseConfig) -> Result<Self> {
+        let (sender, receiver) = mpsc::channel();
+        let handler = spawn_input_thread(sender.clone(), tick_rate);
+        let subscription = realtime::subscribe(cfg, move |change| {
+            sender.send(Event::Remote(change)).is_ok()
+        })?;
+
+        Ok(Self {
+            receiver,
+            handler,
+            sse_handler: None,
+            realtime: Some(subscription),
+        })
     }
 
     /// Get the next event, blocking until one is available

@@ -14,6 +14,7 @@ mod error;
 mod mcp;
 mod render;
 mod storage;
+mod supabase;
 mod taskbook;
 mod tui;
 
@@ -84,6 +85,8 @@ const HELP_TEXT: &str = r#"
       $ tb --timeline
       $ tb --register --server http://localhost:8080 --username user --email a@b.com --password secret123
       $ tb --login --server http://localhost:8080 --username user --password secret123 --key <base64>
+      $ tb --register --supabase-url https://<ref>.supabase.co --anon-key <key> --email a@b.com
+      $ tb --login --supabase-url https://<ref>.supabase.co --anon-key <key> --email a@b.com --key <base64>
       $ tb --logout
       $ tb --status
       $ tb --migrate
@@ -229,6 +232,14 @@ struct Cli {
     /// Encryption key (base64) for login
     #[arg(long)]
     key: Option<String>,
+
+    /// Supabase project URL for register/login (selects the Supabase backend)
+    #[arg(long = "supabase-url", value_name = "URL")]
+    supabase_url: Option<String>,
+
+    /// Supabase anon (publishable) key for register/login
+    #[arg(long = "anon-key", value_name = "KEY")]
+    anon_key: Option<String>,
 }
 
 fn main() {
@@ -236,12 +247,25 @@ fn main() {
 
     // Handle server commands first (interactive prompts for missing values)
     if cli.register {
-        if let Err(e) = auth::register(
+        let result = match auth::supabase_target(
             cli.server.as_deref(),
-            cli.username.as_deref(),
-            cli.email.as_deref(),
-            cli.password.as_deref(),
+            cli.supabase_url.as_deref(),
+            cli.anon_key.as_deref(),
         ) {
+            Some(target) => auth::supabase_register(
+                target,
+                cli.username.as_deref(),
+                cli.email.as_deref(),
+                cli.password.as_deref(),
+            ),
+            None => auth::register(
+                cli.server.as_deref(),
+                cli.username.as_deref(),
+                cli.email.as_deref(),
+                cli.password.as_deref(),
+            ),
+        };
+        if let Err(e) = result {
             eprintln!("Error: {}", e);
             process::exit(1);
         }
@@ -249,12 +273,25 @@ fn main() {
     }
 
     if cli.login {
-        if let Err(e) = auth::login(
+        let result = match auth::supabase_target(
             cli.server.as_deref(),
-            cli.username.as_deref(),
-            cli.password.as_deref(),
-            cli.key.as_deref(),
+            cli.supabase_url.as_deref(),
+            cli.anon_key.as_deref(),
         ) {
+            Some(target) => auth::supabase_login(
+                target,
+                cli.email.as_deref(),
+                cli.password.as_deref(),
+                cli.key.as_deref(),
+            ),
+            None => auth::login(
+                cli.server.as_deref(),
+                cli.username.as_deref(),
+                cli.password.as_deref(),
+                cli.key.as_deref(),
+            ),
+        };
+        if let Err(e) = result {
             eprintln!("Error: {}", e);
             process::exit(1);
         }

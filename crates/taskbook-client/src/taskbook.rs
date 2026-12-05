@@ -8,7 +8,7 @@ use crate::directory::resolve_taskbook_directory;
 use crate::editor;
 use crate::error::{Result, TaskbookError};
 use crate::render::{Render, Stats};
-use crate::storage::{LocalStorage, RemoteStorage, StorageBackend};
+use crate::storage::{LocalStorage, RemoteStorage, StorageBackend, SupabaseStorage};
 use taskbook_common::board::{self, DEFAULT_BOARD};
 use taskbook_common::due;
 use taskbook_common::{Note, StorageItem, Task};
@@ -31,7 +31,15 @@ impl Taskbook {
     pub fn new(taskbook_dir: Option<&Path>) -> Result<Self> {
         let config = Config::load_or_default();
 
-        let storage: Box<dyn StorageBackend> = if config.sync.enabled {
+        let storage: Box<dyn StorageBackend> = if let Some(sb) = config.supabase_sync() {
+            Box::new(SupabaseStorage::new(sb)?)
+        } else if config.sync.enabled {
+            if config.sync.backend == crate::config::SyncBackend::Supabase {
+                return Err(TaskbookError::General(format!(
+                    "sync.backend is \"supabase\" but sync.supabase is missing in {}",
+                    Config::config_file_path().display()
+                )));
+            }
             Box::new(RemoteStorage::new(&config.sync.server_url)?)
         } else {
             let resolved_dir = resolve_taskbook_directory(taskbook_dir)?;
@@ -126,6 +134,11 @@ impl Taskbook {
     }
 
     fn get_boards(&self, data: &HashMap<String, StorageItem>) -> Vec<String> {
+        Self::boards_of(data)
+    }
+
+    /// Board list derived from an item set, without touching storage.
+    pub fn boards_of(data: &HashMap<String, StorageItem>) -> Vec<String> {
         let mut boards = vec![DEFAULT_BOARD.to_string()];
 
         // Iterate items in ID order for deterministic board discovery

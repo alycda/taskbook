@@ -4,9 +4,11 @@ use base64::Engine;
 use colored::Colorize;
 
 use crate::api_client::{ApiClient, LoginRequest, RegisterRequest};
-use crate::config::Config;
+use crate::config::{Config, SupabaseConfig, SyncBackend};
 use crate::credentials::Credentials;
 use crate::error::{Result, TaskbookError};
+use crate::supabase::auth::{AuthClient, SignupOutcome};
+use crate::supabase::session::credentials_for;
 
 fn prompt(message: &str) -> Result<String> {
     print!("{}", message);
@@ -79,6 +81,9 @@ pub fn register(
         server_url: server.clone(),
         token: resp.token,
         encryption_key: key_b64.clone(),
+        refresh_token: None,
+        expires_at: None,
+        user_id: None,
     };
     creds.save()?;
 
@@ -142,6 +147,9 @@ pub fn login(
         server_url: server.clone(),
         token: resp.token,
         encryption_key: key,
+        refresh_token: None,
+        expires_at: None,
+        user_id: None,
     };
     creds.save()?;
 
@@ -158,10 +166,17 @@ pub fn login(
 
 /// Log out and delete credentials.
 pub fn logout() -> Result<()> {
+    let config = Config::load_or_default();
     if let Some(creds) = Credentials::load()? {
-        let client = ApiClient::new(&creds.server_url, Some(&creds.token));
-        // Best-effort server logout
-        let _ = client.logout();
+        // Best-effort server-side session revocation
+        match (&config.sync.supabase, &creds.user_id) {
+            (Some(sb), Some(_)) => {
+                let _ = AuthClient::new(&sb.url, &sb.anon_key).logout(&creds.token);
+            }
+            _ => {
+                let _ = ApiClient::new(&creds.server_url, Some(&creds.token)).logout();
+            }
+        }
     }
 
     Credentials::delete()?;
@@ -179,6 +194,37 @@ pub fn logout() -> Result<()> {
 /// Show current sync status.
 pub fn status() -> Result<()> {
     let config = Config::load_or_default();
+
+    if let Some(sb) = config.supabase_sync() {
+        println!("Mode:   {}", "supabase".green().bold());
+        println!("Project: {}", sb.url);
+        if Credentials::load()?.is_some() {
+            println!("Credentials: {}", "saved".green());
+            // Go through the session manager so an expired access token is
+            // refreshed (and persisted) instead of reported as invalid.
+            let result = crate::supabase::session::SessionManager::from_credentials(sb)
+                .and_then(|s| s.access_token())
+                .and_then(|t| AuthClient::new(&sb.url, &sb.anon_key).get_user(&t));
+            match result {
+                Ok(user) => {
+                    println!("Session:     {}", "valid".green());
+                    let username = user.user_metadata.get("username").and_then(|u| u.as_str());
+                    println!(
+                        "Logged in as: {}{}",
+                        user.email.as_deref().unwrap_or(&user.id),
+                        username.map(|u| format!(" ({u})")).unwrap_or_default()
+                    );
+                }
+                Err(e) => {
+                    println!("Session:     {}", "invalid".red());
+                    println!("Error:       {}", e);
+                }
+            }
+        } else {
+            println!("Credentials: {}", "none".dimmed());
+        }
+        return Ok(());
+    }
 
     if config.sync.enabled {
         println!("Mode:   {}", "remote".green().bold());
@@ -211,5 +257,149 @@ pub fn status() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Resolve whether register/login targets Supabase, and with which project.
+///
+/// `--supabase-url` selects Supabase explicitly; `--server` selects tb-server.
+/// With neither, an existing `sync.backend = "supabase"` config is reused.
+/// The anon key comes from `--anon-key`, then the config, then a prompt.
+pub fn supabase_target(
+    server: Option<&str>,
+    supabase_url: Option<&str>,
+    anon_key: Option<&str>,
+) -> Option<SupabaseConfig> {
+    let config = Config::load_or_default();
+    let saved = config.sync.supabase.clone().unwrap_or_default();
+    let url = match (supabase_url, server) {
+        (Some(u), _) => u.to_string(),
+        (None, Some(_)) => return None,
+        (None, None) if config.sync.backend == SyncBackend::Supabase && !saved.url.is_empty() => {
+            saved.url.clone()
+        }
+        (None, None) => return None,
+    };
+    let anon_key = anon_key
+        .map(str::to_string)
+        .or_else(|| {
+            (!saved.anon_key.is_empty() && saved.url == url).then(|| saved.anon_key.clone())
+        })
+        .unwrap_or_default();
+    Some(SupabaseConfig { url, anon_key })
+}
+
+fn require_anon_key(target: &mut SupabaseConfig) -> Result<()> {
+    if target.anon_key.is_empty() {
+        target.anon_key = prompt("Anon key: ")?;
+    }
+    Ok(())
+}
+
+/// Register a Supabase Auth user (email + password) and enable Supabase sync.
+pub fn supabase_register(
+    mut target: SupabaseConfig,
+    username: Option<&str>,
+    email: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    println!("{}", "Register new Supabase account".bold());
+    println!();
+    require_anon_key(&mut target)?;
+
+    let mail = match email {
+        Some(e) => e.to_string(),
+        None => prompt("Email: ")?,
+    };
+    let pass = match password {
+        Some(p) => p.to_string(),
+        None => {
+            let p1 = prompt_password("Password: ")?;
+            let p2 = prompt_password("Confirm password: ")?;
+            if p1 != p2 {
+                return Err(TaskbookError::Auth("passwords do not match".to_string()));
+            }
+            p1
+        }
+    };
+
+    let client = AuthClient::new(&target.url, &target.anon_key);
+    let outcome = client.sign_up(&mail, &pass, username)?;
+
+    // The key is generated locally either way and must be shown either way:
+    // it never reaches Supabase and cannot be recovered.
+    let key = taskbook_common::encryption::generate_key();
+    let key_b64 = base64::engine::general_purpose::STANDARD.encode(key);
+
+    match outcome {
+        SignupOutcome::Session(session) => {
+            credentials_for(&target.url, &session, key_b64.clone()).save()?;
+            let mut config = Config::load_or_default();
+            config.enable_supabase_sync(target)?;
+            println!();
+            println!("{}", "Registration successful!".green().bold());
+            println!("{}", "Supabase sync is now enabled.".green());
+        }
+        SignupOutcome::ConfirmationRequired { email } => {
+            println!();
+            println!(
+                "{}",
+                format!(
+                    "Check {} for a confirmation link, then log in with --login and the key below.",
+                    email.as_deref().unwrap_or("your inbox")
+                )
+                .yellow()
+            );
+        }
+    }
+
+    println!();
+    println!(
+        "{}",
+        "Your encryption key (save this — it cannot be recovered):".yellow()
+    );
+    println!();
+    println!("  {}", key_b64.bright_white().bold());
+    println!();
+    Ok(())
+}
+
+/// Sign in to Supabase Auth with email + password and enable Supabase sync.
+pub fn supabase_login(
+    mut target: SupabaseConfig,
+    email: Option<&str>,
+    password: Option<&str>,
+    encryption_key: Option<&str>,
+) -> Result<()> {
+    println!("{}", "Login (Supabase)".bold());
+    println!();
+    require_anon_key(&mut target)?;
+
+    let mail = match email {
+        Some(e) => e.to_string(),
+        None => prompt("Email: ")?,
+    };
+    let pass = match password {
+        Some(p) => p.to_string(),
+        None => prompt_password("Password: ")?,
+    };
+    let key = match encryption_key {
+        Some(k) => k.to_string(),
+        None => prompt("Encryption key: ")?,
+    };
+
+    let session =
+        AuthClient::new(&target.url, &target.anon_key).sign_in_with_password(&mail, &pass)?;
+    let creds = credentials_for(&target.url, &session, key);
+    // Fail before saving anything if the key is malformed.
+    creds.encryption_key_bytes()?;
+    creds.save()?;
+
+    let mut config = Config::load_or_default();
+    config.enable_supabase_sync(target)?;
+
+    println!();
+    println!("{}", "Login successful!".green().bold());
+    println!("{}", "Supabase sync is now enabled.".green());
     Ok(())
 }

@@ -169,6 +169,9 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()> 
                     _ => {} // Data will be loaded when user switches views
                 }
             }
+            event::Event::Remote(change) => {
+                app.apply_remote_change(change)?;
+            }
         }
     }
 
@@ -177,6 +180,14 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()> 
 
 /// Create the appropriate event handler based on sync configuration.
 fn create_event_handler(config: &Config) -> event::EventHandler {
+    if let Some(sb) = config.supabase_sync() {
+        // Without realtime the TUI still works; it just won't see remote
+        // edits until the next local action refreshes.
+        if let Ok(handler) = event::EventHandler::new_with_supabase(250, sb) {
+            return handler;
+        }
+        return event::EventHandler::new(250);
+    }
     if config.sync.enabled {
         if let Ok(Some(creds)) = Credentials::load() {
             return event::EventHandler::new_with_sse(250, creds.server_url, creds.token);

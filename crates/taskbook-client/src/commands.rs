@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::credentials::Credentials;
 use crate::directory::resolve_taskbook_directory;
 use crate::error::{Result, TaskbookError};
-use crate::storage::{LocalStorage, StorageBackend};
+use crate::storage::{LocalStorage, StorageBackend, SupabaseStorage};
 use crate::taskbook::Taskbook;
 use taskbook_common::encryption::encrypt_item;
 
@@ -139,6 +139,31 @@ pub fn migrate(taskbook_dir: Option<PathBuf>) -> Result<()> {
     })?;
 
     let config = Config::load_or_default();
+
+    if let Some(sb) = config.supabase_sync() {
+        let resolved_dir = resolve_taskbook_directory(taskbook_dir.as_deref())?;
+        let local = LocalStorage::new(&resolved_dir)?;
+        let items = local.get()?;
+        let archive = local.get_archive()?;
+        // Replace-all semantics: the backend diffs against what the project
+        // already holds and deletes rows absent locally.
+        let remote = SupabaseStorage::new(sb)?;
+        remote.set(&items)?;
+        remote.set_archive(&archive)?;
+        println!(
+            "{}",
+            format!(
+                "Migrated {} items and {} archived items to Supabase ({}).",
+                items.len(),
+                archive.len(),
+                sb.url
+            )
+            .green()
+            .bold()
+        );
+        return Ok(());
+    }
+
     let encryption_key = creds.encryption_key_bytes()?;
     let engine = base64::engine::general_purpose::STANDARD;
 

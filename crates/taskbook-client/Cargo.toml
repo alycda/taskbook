@@ -22,9 +22,11 @@ uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
 ratatui = "0.30"
 crossterm = "0.29"
-reqwest = { version = "0.13", default-features = false, features = ["json", "blocking", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "blocking", "rustls", "query"] }
 base64 = "0.23"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "rt", "net", "time", "macros", "sync"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 rpassword = "7"
 fs2 = "0.4"
 unicode-width = "0.2"

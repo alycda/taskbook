@@ -194,6 +194,30 @@ impl SortMethod {
     }
 }
 
+/// Which remote backend `sync.enabled = true` talks to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncBackend {
+    /// The bundled `tb-server` (axum HTTP API + SSE).
+    #[default]
+    Server,
+    /// A Supabase project (PostgREST + Supabase Auth + Realtime).
+    Supabase,
+}
+
+/// Supabase project coordinates. Neither value is secret: the anon key is a
+/// public client key; access control is enforced by RLS on the `items` table.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SupabaseConfig {
+    /// Project URL, e.g. `https://<ref>.supabase.co`.
+    #[serde(default)]
+    pub url: String,
+    /// Project anon (publishable) key, sent as the `apikey` header.
+    #[serde(default)]
+    pub anon_key: String,
+}
+
 /// Sync configuration for remote server
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -201,8 +225,14 @@ pub struct SyncConfig {
     #[serde(default)]
     pub enabled: bool,
 
+    #[serde(default)]
+    pub backend: SyncBackend,
+
     #[serde(default = "default_server_url")]
     pub server_url: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supabase: Option<SupabaseConfig>,
 }
 
 fn default_server_url() -> String {
@@ -213,7 +243,9 @@ impl Default for SyncConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            backend: SyncBackend::default(),
             server_url: default_server_url(),
+            supabase: None,
         }
     }
 }
@@ -389,8 +421,25 @@ impl Config {
     /// Enable sync with the given server URL and save
     pub fn enable_sync(&mut self, server_url: &str) -> Result<()> {
         self.sync.enabled = true;
+        self.sync.backend = SyncBackend::Server;
         self.sync.server_url = server_url.to_string();
         self.save()
+    }
+
+    /// Enable sync against a Supabase project and save
+    pub fn enable_supabase_sync(&mut self, supabase: SupabaseConfig) -> Result<()> {
+        self.sync.enabled = true;
+        self.sync.backend = SyncBackend::Supabase;
+        self.sync.supabase = Some(supabase);
+        self.save()
+    }
+
+    /// The Supabase project config, when sync is enabled with the Supabase backend.
+    pub fn supabase_sync(&self) -> Option<&SupabaseConfig> {
+        match (self.sync.enabled, self.sync.backend) {
+            (true, SyncBackend::Supabase) => self.sync.supabase.as_ref(),
+            _ => None,
+        }
     }
 
     /// Disable sync and save
@@ -431,6 +480,24 @@ mod tests {
         }"#;
         let config: Config = serde_json::from_str(json).unwrap();
         assert_eq!(config.default_view, ViewMode::Board);
+        // Pre-Supabase configs keep the server backend.
+        assert_eq!(config.sync.backend, SyncBackend::Server);
+        assert!(config.supabase_sync().is_none());
+    }
+
+    #[test]
+    fn supabase_sync_config_deserializes() {
+        let json = r#"{
+            "sync": {
+                "enabled": true,
+                "backend": "supabase",
+                "supabase": { "url": "https://abc.supabase.co", "anonKey": "anon" }
+            }
+        }"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        let sb = config.supabase_sync().expect("supabase backend active");
+        assert_eq!(sb.url, "https://abc.supabase.co");
+        assert_eq!(sb.anon_key, "anon");
     }
 
     #[test]
