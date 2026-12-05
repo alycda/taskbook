@@ -120,7 +120,8 @@ one refresh request.
   creating an item at the same moment can pick the same id, and the later
   write wins. The tb-server backend has the same problem.
 - Broadcast and presence (shared boards, live device/agent status) are not
-  implemented yet. The protocol module is the extension point. Joining with
+  implemented yet. The plan and handoff are in
+  [`docs/superpowers/plans/2026-12-05-realtime-broadcast-presence.md`](superpowers/plans/2026-12-05-realtime-broadcast-presence.md). The protocol module is the extension point. Joining with
   `broadcast`/`presence` config and handling vsn 2.0.0's binary
   user-broadcast frames (kinds 3 and 4) is what remains.
 
