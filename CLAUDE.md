@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with th
 
 ## Project Overview
 
-Taskbook-rs is a Rust port of the Node.js [taskbook](https://github.com/klaussinani/taskbook) CLI application. It provides task and note management from the command line with board organization, priority levels, and timeline views. It supports both local file storage and remote server sync with client-side encryption.
+Taskbook-rs is a Rust port of the Node.js [taskbook](https://github.com/klaussinani/taskbook) CLI application. It provides task and note management from the command line with board organization, priority levels, and timeline views. It supports local file storage, remote server sync, and a Supabase backend (PostgREST + Supabase Auth + Realtime), all remote options with client-side encryption.
 
 ## Build & Development
 
@@ -72,7 +72,18 @@ crates/
 │       ├── storage/
 │       │   ├── mod.rs      # StorageBackend trait
 │       │   ├── local.rs    # LocalStorage (file-based)
-│       │   └── remote.rs   # RemoteStorage (HTTP + encryption)
+│       │   ├── remote.rs   # RemoteStorage (HTTP + encryption)
+│       │   └── supabase.rs # SupabaseStorage (PostgREST, per-row diff writes)
+│       ├── supabase/
+│       │   ├── auth.rs     # Supabase Auth (GoTrue) client, blocking
+│       │   ├── session.rs  # Access-token refresh; file-locked, rotation-safe
+│       │   ├── rest.rs     # PostgREST client for `items` (paged, chunked)
+│       │   ├── codec.rs    # Item <-> base64 ciphertext columns
+│       │   ├── e2e_tests.rs # #[ignore] live-stack test (see docs/supabase.md)
+│       │   └── realtime/
+│       │       ├── protocol.rs # Phoenix vsn 2.0.0 frames (from realtime-js)
+│       │       ├── client.rs   # Socket loop: join, heartbeat, backoff, token push
+│       │       └── mod.rs      # postgres_changes -> decrypted RemoteChange
 │       └── tui/            # Interactive TUI (ratatui + crossterm)
 │
 └── taskbook-server/        # Server binary (tb-server)
@@ -99,7 +110,9 @@ crates/
 
 ### Key Design Decisions
 
-1. **StorageBackend Trait**: `Taskbook` business logic is storage-agnostic via `Box<dyn StorageBackend>`. Backend selection is config-driven — local file storage by default, remote server when `sync.enabled = true`.
+1. **StorageBackend Trait**: `Taskbook` business logic is storage-agnostic via `Box<dyn StorageBackend>`. Backend selection is config-driven — local file storage by default, remote server when `sync.enabled = true`, Supabase when additionally `sync.backend = "supabase"`. The config models this as `SyncConfig { enabled, remote: Remote }`, where `Remote` is an enum tagged by `backend` and flattened into `sync` (an untagged legacy config means `server`). `Credentials` likewise flattens a `Session` enum (`Server { token }` / `Supabase { token, refresh_token, expires_at, user_id }`). Adding a backend means adding a variant, and the compiler then flags every place that has to handle it.
+
+   The Supabase backend keeps a plaintext snapshot per partition and turns each whole-set `set()` into per-row upserts/deletes. Realtime runs on its own thread with a current-thread tokio runtime; everything else (including the realtime thread's REST/Auth calls, via `spawn_blocking`) stays blocking `reqwest`. See `docs/supabase.md`.
 
 2. **Client-Side Encryption**: All data is encrypted with AES-256-GCM before being sent to the server. The 32-byte encryption key is generated on registration and never leaves the client. Each item is encrypted individually with a unique random nonce.
 
@@ -160,7 +173,11 @@ tb --register --server <url> --username <name> --email <email> --password <pass>
 tb --login --server <url> --username <name> --password <pass> --key <base64>
 tb --logout
 tb --status
-tb --migrate                # Push local data to server
+tb --migrate                # Push local data to server (or Supabase)
+
+# Supabase backend (schema: supabase/migrations/)
+tb --register --supabase-url <url> --anon-key <key> --email <email> [--username <name>] --password <pass>
+tb --login --supabase-url <url> --anon-key <key> --email <email> --password <pass> --key <base64>
 
 # Mode
 tb --cli                    # Force non-interactive CLI mode
@@ -235,6 +252,11 @@ All under `/api/v1/` unless noted:
 | GET | /events | Yes | SSE stream for real-time sync notifications |
 
 ## Dependencies
+
+### Client (taskbook-client) — Supabase additions
+- `tokio` (rt, net, time, macros, sync) - Realtime socket runtime
+- `tokio-tungstenite` (rustls native roots) - Phoenix channels websocket
+- `futures-util` - Sink/Stream for the websocket
 
 ### Client (taskbook-client)
 - `clap` - CLI argument parsing

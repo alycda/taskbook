@@ -1,8 +1,10 @@
 mod local;
 mod remote;
+mod supabase;
 
 pub use local::LocalStorage;
 pub use remote::RemoteStorage;
+pub use supabase::SupabaseStorage;
 
 use std::collections::HashMap;
 

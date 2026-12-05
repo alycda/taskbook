@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Config, SortMethod};
 use crate::error::Result;
 use crate::render::Stats;
+use crate::supabase::realtime::RemoteChange;
 use crate::taskbook::Taskbook;
 use taskbook_common::board;
 use taskbook_common::StorageItem;
@@ -233,7 +234,7 @@ impl App {
     /// Refresh items from storage
     pub fn refresh_items(&mut self) -> Result<()> {
         self.items = self.taskbook.get_all_items()?;
-        self.boards = self.taskbook.get_all_boards()?;
+        self.boards = Taskbook::boards_of(&self.items);
         self.update_display_order();
         self.recalculate_stats();
 
@@ -242,6 +243,52 @@ impl App {
             self.selected_index = self.display_order.len() - 1;
         }
 
+        Ok(())
+    }
+
+    /// Apply one decrypted remote change (Supabase Realtime) to the in-memory
+    /// view without refetching. Changes for the partition not on screen are
+    /// ignored; switching views reloads from storage anyway.
+    pub fn apply_remote_change(&mut self, change: RemoteChange) -> Result<()> {
+        let showing_archive = self.view == ViewMode::Archive;
+        match change {
+            RemoteChange::Upsert {
+                archived,
+                key,
+                item,
+            } if archived == showing_archive => {
+                self.items.insert(key, *item);
+            }
+            RemoteChange::Delete { archived, key } if archived == showing_archive => {
+                self.items.remove(&key);
+            }
+            RemoteChange::Upsert { .. } | RemoteChange::Delete { .. } => return Ok(()),
+            RemoteChange::Resync => {
+                return if showing_archive {
+                    self.items = self.taskbook.get_all_archive_items()?;
+                    self.update_display_order();
+                    self.recalculate_stats();
+                    Ok(())
+                } else {
+                    self.refresh_items()
+                };
+            }
+            RemoteChange::Disconnected { reason, retry_in } => {
+                self.set_status(
+                    format!("sync offline: {reason} (retry in {}s)", retry_in.as_secs()),
+                    StatusKind::Error,
+                );
+                return Ok(());
+            }
+        }
+        if !showing_archive {
+            self.boards = Taskbook::boards_of(&self.items);
+        }
+        self.update_display_order();
+        self.recalculate_stats();
+        if !self.display_order.is_empty() && self.selected_index >= self.display_order.len() {
+            self.selected_index = self.display_order.len() - 1;
+        }
         Ok(())
     }
 

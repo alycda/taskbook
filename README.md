@@ -10,7 +10,7 @@ A Rust port of [taskbook](https://github.com/klaussinani/taskbook) - tasks, boar
 - Priority levels and progress tracking
 - Timeline and archive views
 - Customizable themes (including Catppuccin)
-- **Optional server sync** with end-to-end encryption (AES-256-GCM)
+- **Optional server sync** with end-to-end encryption (AES-256-GCM), via `tb-server` or a Supabase project
 
 ## Installation
 
@@ -122,7 +122,12 @@ tb --logout
 
 All data is encrypted client-side with AES-256-GCM before being sent to the server. Your encryption key is generated locally during registration and never leaves your device.
 
-See [Server Setup](docs/server.md) for running your own server.
+See [Server Setup](docs/server.md) for running your own server, or use a
+Supabase project instead of `tb-server` — see [Supabase Backend](docs/supabase.md):
+
+```bash
+tb --register --supabase-url https://<ref>.supabase.co --anon-key <anon key> --email you@example.com
+```
 
 ## Configuration
 
@@ -136,6 +141,7 @@ Configuration is stored in `~/.config/taskbook/taskbook.json` (honoring `$XDG_CO
   "theme": "catppuccin-macchiato",
   "sync": {
     "enabled": false,
+    "backend": "server",
     "serverUrl": "http://localhost:8080"
   }
 }
@@ -156,6 +162,7 @@ See the [docs](docs/) folder for detailed documentation:
 - [Configuration](docs/configuration.md)
 - [Server Setup](docs/server.md)
 - [Sync & Encryption](docs/sync.md)
+- [Supabase Backend](docs/supabase.md)
 - [Kubernetes Deployment](docs/kubernetes.md)
 
 ## Data Compatibility

@@ -3,12 +3,12 @@ use std::path::Path;
 
 use arboard::Clipboard;
 
-use crate::config::Config;
+use crate::config::{Config, Remote};
 use crate::directory::resolve_taskbook_directory;
 use crate::editor;
 use crate::error::{Result, TaskbookError};
 use crate::render::{Render, Stats};
-use crate::storage::{LocalStorage, RemoteStorage, StorageBackend};
+use crate::storage::{LocalStorage, RemoteStorage, StorageBackend, SupabaseStorage};
 use taskbook_common::board::{self, DEFAULT_BOARD};
 use taskbook_common::due;
 use taskbook_common::{Note, StorageItem, Task};
@@ -31,11 +31,13 @@ impl Taskbook {
     pub fn new(taskbook_dir: Option<&Path>) -> Result<Self> {
         let config = Config::load_or_default();
 
-        let storage: Box<dyn StorageBackend> = if config.sync.enabled {
-            Box::new(RemoteStorage::new(&config.sync.server_url)?)
-        } else {
-            let resolved_dir = resolve_taskbook_directory(taskbook_dir)?;
-            Box::new(LocalStorage::new(&resolved_dir)?)
+        let storage: Box<dyn StorageBackend> = match config.active_remote() {
+            None => {
+                let resolved_dir = resolve_taskbook_directory(taskbook_dir)?;
+                Box::new(LocalStorage::new(&resolved_dir)?)
+            }
+            Some(Remote::Server(server)) => Box::new(RemoteStorage::new(&server.server_url)?),
+            Some(Remote::Supabase(sb)) => Box::new(SupabaseStorage::new(sb)?),
         };
 
         let render = Render::new(config);
@@ -126,6 +128,11 @@ impl Taskbook {
     }
 
     fn get_boards(&self, data: &HashMap<String, StorageItem>) -> Vec<String> {
+        Self::boards_of(data)
+    }
+
+    /// Board list derived from an item set, without touching storage.
+    pub fn boards_of(data: &HashMap<String, StorageItem>) -> Vec<String> {
         let mut boards = vec![DEFAULT_BOARD.to_string()];
 
         // Iterate items in ID order for deterministic board discovery
