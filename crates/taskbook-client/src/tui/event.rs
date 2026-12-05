@@ -77,7 +77,7 @@ impl EventHandler {
     pub fn new_with_sse(tick_rate: u64, server_url: String, token: String) -> Self {
         let (sender, receiver) = mpsc::channel();
         let handler = spawn_input_thread(sender.clone(), tick_rate);
-        let sse_handler = spawn_sse_thread(sender, server_url, token);
+        let sse_handler = spawn_sse_thread(sender, server_url, token, SSE_RETRY);
 
         Self {
             receiver,
@@ -146,10 +146,26 @@ fn spawn_input_thread(sender: mpsc::Sender<Event>, tick_rate: u64) -> thread::Jo
     })
 }
 
+/// Delay between SSE reconnect attempts.
+const SSE_RETRY: Duration = Duration::from_secs(5);
+
+/// Events sent on every successful SSE (re)connect. The stream only carries
+/// changes made while it is open, so anything written while it was down
+/// (or before the first connect) is missed. Reloading both partitions
+/// covers that gap. This is the same as the `Resync` the Realtime path
+/// sends on each join.
+fn resync_events() -> [Event; 2] {
+    [
+        Event::DataChanged { archived: false },
+        Event::DataChanged { archived: true },
+    ]
+}
+
 fn spawn_sse_thread(
     sender: mpsc::Sender<Event>,
     server_url: String,
     token: String,
+    retry: Duration,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let client = reqwest::blocking::Client::new();
@@ -164,6 +180,11 @@ fn spawn_sse_thread(
 
             match resp {
                 Ok(response) if response.status().is_success() => {
+                    for event in resync_events() {
+                        if sender.send(event).is_err() {
+                            return; // TUI closed
+                        }
+                    }
                     let reader = std::io::BufReader::new(response);
                     let mut current_event = String::new();
                     let mut current_data = String::new();
@@ -195,10 +216,82 @@ fn spawn_sse_thread(
             }
 
             // Reconnect after delay; exit if TUI has closed (sender dropped)
-            thread::sleep(Duration::from_secs(5));
+            thread::sleep(retry);
             if sender.send(Event::Tick).is_err() {
                 return;
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// Minimal SSE server: each connection gets the next body, then is
+    /// closed, which forces the client to reconnect.
+    fn serve(bodies: Vec<&'static str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for body in bodies {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = conn.read(&mut buf).unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                     Connection: close\r\n\r\n{body}"
+                );
+            }
+            // Keep the listener open but unanswered so later reconnects hang
+            // instead of erroring into a busy loop.
+            thread::sleep(Duration::from_secs(30));
+        });
+        format!("http://{addr}")
+    }
+
+    fn label(e: Event) -> &'static str {
+        match e {
+            Event::DataChanged { archived: false } => "items",
+            Event::DataChanged { archived: true } => "archive",
+            _ => "other",
+        }
+    }
+
+    #[test]
+    fn every_successful_connect_reloads_both_partitions() {
+        let url = serve(vec![
+            "event: data_changed\ndata: items\n\n",
+            "event: data_changed\ndata: archive\n\n",
+        ]);
+        let (tx, rx) = mpsc::channel();
+        let _h = spawn_sse_thread(tx, url, "t".into(), Duration::from_millis(50));
+
+        let mut got = Vec::new();
+        while got.len() < 6 {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                // The reconnect loop also sends Tick to detect a closed TUI.
+                Ok(Event::Tick) => {}
+                Ok(e) => got.push(label(e)),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                "items", "archive", "items", // connect 1: resync, then the event
+                "items", "archive", "archive", // reconnect: resync, then the event
+            ]
+        );
+    }
 }
