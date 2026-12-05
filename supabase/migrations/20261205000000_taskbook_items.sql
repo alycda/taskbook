@@ -75,12 +75,21 @@ revoke all on table public.items from anon;
 grant select, insert, update, delete on table public.items to authenticated;
 
 -- Per-user cap mirroring tb-server's MAX_ITEMS_PER_CATEGORY (10k per partition).
+-- Upserts arrive as INSERT ... ON CONFLICT DO UPDATE, and BEFORE INSERT
+-- triggers fire before the conflict is resolved, so an edit to an existing
+-- row passes through here too. Only rows that would be new count against
+-- the cap.
 create or replace function public.items_enforce_quota()
 returns trigger
 language plpgsql
 set search_path = ''
 as $$
 begin
+  if exists (select 1 from public.items
+             where user_id = new.user_id and archived = new.archived
+               and item_key = new.item_key) then
+    return new;
+  end if;
   if (select count(*) from public.items
       where user_id = new.user_id and archived = new.archived) >= 10000 then
     raise exception 'too many items: maximum is 10000 per partition'

@@ -8,7 +8,7 @@ use crate::config::{Config, Remote, SupabaseConfig};
 use crate::credentials::{Credentials, ServerSession, Session};
 use crate::error::{Result, TaskbookError};
 use crate::supabase::auth::{AuthClient, SignupOutcome};
-use crate::supabase::session::credentials_for;
+use crate::supabase::session::{credentials_for, SessionManager};
 
 fn prompt(message: &str) -> Result<String> {
     print!("{}", message);
@@ -165,7 +165,19 @@ pub fn logout() -> Result<()> {
         // Best-effort server-side session revocation
         match (&creds.session, &config.sync.remote) {
             (Session::Supabase(session), Remote::Supabase(sb)) => {
-                let _ = AuthClient::new(&sb.url, &sb.anon_key).logout(&session.token);
+                // GoTrue rejects /logout for an expired access token, which
+                // would leave the refresh token valid server-side. Go through
+                // the session manager so a stale token is refreshed first.
+                let token = SessionManager::from_credentials(sb)
+                    .and_then(|m| m.access_token())
+                    .unwrap_or_else(|_| session.token.clone());
+                if let Err(e) = AuthClient::new(&sb.url, &sb.anon_key).logout(&token) {
+                    eprintln!(
+                        "{} could not revoke the session on the server ({e}); \
+                         it stays valid there until it expires.",
+                        "Warning:".yellow()
+                    );
+                }
             }
             // A Supabase session without its project config can't be revoked
             // (no anon key); deleting the file below is all we can do.

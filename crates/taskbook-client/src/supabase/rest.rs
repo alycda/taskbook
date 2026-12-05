@@ -61,10 +61,6 @@ impl RestClient {
         }
     }
 
-    pub fn session(&self) -> &Arc<SessionManager> {
-        &self.session
-    }
-
     /// Send a request with a fresh bearer token, retrying once with a
     /// refreshed token if PostgREST answers 401 (JWT expired/revoked early).
     fn send(

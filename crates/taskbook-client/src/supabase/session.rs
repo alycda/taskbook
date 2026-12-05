@@ -57,14 +57,22 @@ pub(crate) enum RefreshPlan {
 ///
 /// `rejected` is an access token the server just answered 401 for; a session
 /// carrying that token is never adopted even if its `expires_at` looks fresh.
+///
+/// `stale_disk` is a refresh token this process spent but could not replace
+/// on disk (the save after a successful refresh failed). When the file still
+/// holds it, the file is behind memory, not ahead of it: memory wins, and the
+/// spent token is never replayed.
 pub(crate) fn plan_refresh(
     mem: &Tokens,
     disk: &Tokens,
     now: i64,
     rejected: Option<&str>,
+    stale_disk: Option<&str>,
 ) -> RefreshPlan {
     let usable = |t: &Tokens| t.is_fresh(now) && rejected != Some(t.access_token.as_str());
-    if disk.refresh_token != mem.refresh_token {
+    let rotated_elsewhere =
+        disk.refresh_token != mem.refresh_token && stale_disk != Some(disk.refresh_token.as_str());
+    if rotated_elsewhere {
         // Rotated elsewhere: our in-memory refresh token is spent.
         if usable(disk) {
             RefreshPlan::Adopt(disk.clone())
@@ -81,7 +89,14 @@ pub(crate) fn plan_refresh(
 pub struct SessionManager {
     auth: AuthClient,
     user_id: String,
-    tokens: Mutex<Tokens>,
+    state: Mutex<State>,
+}
+
+struct State {
+    tokens: Tokens,
+    /// Set while the credentials file still holds a refresh token this
+    /// process already spent; see [`plan_refresh`].
+    stale_disk: Option<String>,
 }
 
 impl SessionManager {
@@ -94,7 +109,10 @@ impl SessionManager {
         Ok(Self {
             auth: AuthClient::new(&cfg.url, &cfg.anon_key),
             user_id: session.user_id.clone(),
-            tokens: Mutex::new(Tokens::from_session(session)),
+            state: Mutex::new(State {
+                tokens: Tokens::from_session(session),
+                stale_disk: None,
+            }),
         })
     }
 
@@ -105,9 +123,9 @@ impl SessionManager {
     /// A non-expired access token, refreshing first if it is within the margin.
     pub fn access_token(&self) -> Result<String> {
         {
-            let t = self.lock_tokens();
-            if t.is_fresh(now()) {
-                return Ok(t.access_token.clone());
+            let st = self.lock_state();
+            if st.tokens.is_fresh(now()) {
+                return Ok(st.tokens.access_token.clone());
             }
         }
         self.refresh(None)
@@ -137,30 +155,40 @@ impl SessionManager {
             }
         };
 
-        let mut mem = self.lock_tokens();
-        let plan = plan_refresh(&mem, &disk, now(), rejected);
+        let mut st = self.lock_state();
+        let plan = plan_refresh(&st.tokens, &disk, now(), rejected, st.stale_disk.as_deref());
         let next = match plan {
             RefreshPlan::Adopt(t) => t,
-            RefreshPlan::Refresh(rt) => {
-                let session = self.auth.refresh(&rt)?;
-                let t = tokens_from_session(&session);
-                if let Session::Supabase(s) = &mut disk_creds.session {
-                    s.token = t.access_token.clone();
-                    s.refresh_token = t.refresh_token.clone();
-                    s.expires_at = t.expires_at;
-                }
-                disk_creds.save()?;
-                t
-            }
+            RefreshPlan::Refresh(rt) => tokens_from_session(&self.auth.refresh(&rt)?),
         };
-        *mem = next;
-        Ok(mem.access_token.clone())
+        // Once the server has rotated, `next` is the only live session.
+        // Commit it to memory before persisting so a failed save cannot leave
+        // this process holding the refresh token it just spent.
+        st.tokens = next;
+
+        if st.tokens.refresh_token != disk.refresh_token {
+            if let Session::Supabase(s) = &mut disk_creds.session {
+                s.token = st.tokens.access_token.clone();
+                s.refresh_token = st.tokens.refresh_token.clone();
+                s.expires_at = st.tokens.expires_at;
+            }
+            if let Err(e) = disk_creds.save() {
+                // Keep the rotated tokens; remember that the file is behind so
+                // the next refresh neither replays its token nor adopts it.
+                // The save is retried on that refresh.
+                st.stale_disk = Some(disk.refresh_token.clone());
+                return Err(e);
+            }
+        }
+        // Memory and the file now agree.
+        st.stale_disk = None;
+        Ok(st.tokens.access_token.clone())
     }
 
-    fn lock_tokens(&self) -> std::sync::MutexGuard<'_, Tokens> {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
         // A poisoned lock only means another thread panicked mid-read of a
         // plain struct; the data is still consistent.
-        self.tokens.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -220,7 +248,7 @@ mod tests {
     #[test]
     fn refreshes_own_token_when_disk_unchanged() {
         let mem = t("a1", "r1", 100);
-        let plan = plan_refresh(&mem, &mem.clone(), 90, None);
+        let plan = plan_refresh(&mem, &mem.clone(), 90, None, None);
         assert_eq!(plan, RefreshPlan::Refresh("r1".into()));
     }
 
@@ -229,7 +257,7 @@ mod tests {
         let mem = t("a1", "r1", 100);
         let disk = t("a2", "r2", 5000);
         assert_eq!(
-            plan_refresh(&mem, &disk, 90, None),
+            plan_refresh(&mem, &disk, 90, None, None),
             RefreshPlan::Adopt(disk)
         );
     }
@@ -241,7 +269,7 @@ mod tests {
         let mem = t("a1", "r1", 100);
         let disk = t("a2", "r2", 120);
         assert_eq!(
-            plan_refresh(&mem, &disk, 110, None),
+            plan_refresh(&mem, &disk, 110, None, None),
             RefreshPlan::Refresh("r2".into())
         );
     }
@@ -250,13 +278,44 @@ mod tests {
     fn rejected_token_is_not_adopted_even_if_unexpired() {
         let mem = t("a1", "r1", 5000);
         assert_eq!(
-            plan_refresh(&mem, &mem.clone(), 90, Some("a1")),
+            plan_refresh(&mem, &mem.clone(), 90, Some("a1"), None),
             RefreshPlan::Refresh("r1".into())
         );
         // ...but a different token rotated in by another process is fine.
         let disk = t("a2", "r2", 5000);
         assert_eq!(
-            plan_refresh(&mem, &disk, 90, Some("a1")),
+            plan_refresh(&mem, &disk, 90, Some("a1"), None),
+            RefreshPlan::Adopt(disk)
+        );
+    }
+
+    #[test]
+    fn failed_save_never_replays_the_spent_token() {
+        // We spent r1 and rotated to r2, but saving r2 failed, so the file
+        // still says r1. Once a2 expires, refresh with r2; r1 is spent and
+        // replaying it would revoke the session.
+        let mem = t("a2", "r2", 100);
+        let disk = t("a1", "r1", 50);
+        assert_eq!(
+            plan_refresh(&mem, &disk, 90, None, Some("r1")),
+            RefreshPlan::Refresh("r2".into())
+        );
+        // While a2 is still fresh, keep using it.
+        let mem = t("a2", "r2", 5000);
+        assert_eq!(
+            plan_refresh(&mem, &disk, 90, None, Some("r1")),
+            RefreshPlan::Adopt(mem)
+        );
+    }
+
+    #[test]
+    fn stale_marker_does_not_hide_a_real_rotation() {
+        // The file moved past our stale r1 (another process logged in again
+        // or rotated r2 -> r3): that is a genuine rotation; adopt it.
+        let mem = t("a2", "r2", 100);
+        let disk = t("a3", "r3", 5000);
+        assert_eq!(
+            plan_refresh(&mem, &disk, 90, None, Some("r1")),
             RefreshPlan::Adopt(disk)
         );
     }
@@ -267,7 +326,7 @@ mod tests {
         // the memory already updated by the first and adopts it.
         let mem = t("a2", "r2", 5000);
         assert_eq!(
-            plan_refresh(&mem, &mem.clone(), 90, None),
+            plan_refresh(&mem, &mem.clone(), 90, None, None),
             RefreshPlan::Adopt(mem)
         );
     }
