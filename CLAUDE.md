@@ -110,7 +110,7 @@ crates/
 
 ### Key Design Decisions
 
-1. **StorageBackend Trait**: `Taskbook` business logic is storage-agnostic via `Box<dyn StorageBackend>`. Backend selection is config-driven — local file storage by default, remote server when `sync.enabled = true`, Supabase when additionally `sync.backend = "supabase"`.
+1. **StorageBackend Trait**: `Taskbook` business logic is storage-agnostic via `Box<dyn StorageBackend>`. Backend selection is config-driven — local file storage by default, remote server when `sync.enabled = true`, Supabase when additionally `sync.backend = "supabase"`. The config models this as `SyncConfig { enabled, remote: Remote }`, where `Remote` is an enum tagged by `backend` and flattened into `sync` (an untagged legacy config means `server`). `Credentials` likewise flattens a `Session` enum (`Server { token }` / `Supabase { token, refresh_token, expires_at, user_id }`). Adding a backend means adding a variant, and the compiler then flags every place that has to handle it.
 
    The Supabase backend keeps a plaintext snapshot per partition and turns each whole-set `set()` into per-row upserts/deletes. Realtime runs on its own thread with a current-thread tokio runtime; everything else (including the realtime thread's REST/Auth calls, via `spawn_blocking`) stays blocking `reqwest`. See `docs/supabase.md`.
 

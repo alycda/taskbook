@@ -4,7 +4,7 @@ use base64::Engine;
 use colored::Colorize;
 
 use crate::api_client::{ApiClient, EncryptedItemData};
-use crate::config::Config;
+use crate::config::{Config, Remote};
 use crate::credentials::Credentials;
 use crate::directory::resolve_taskbook_directory;
 use crate::error::{Result, TaskbookError};
@@ -140,29 +140,34 @@ pub fn migrate(taskbook_dir: Option<PathBuf>) -> Result<()> {
 
     let config = Config::load_or_default();
 
-    if let Some(sb) = config.supabase_sync() {
-        let resolved_dir = resolve_taskbook_directory(taskbook_dir.as_deref())?;
-        let local = LocalStorage::new(&resolved_dir)?;
-        let items = local.get()?;
-        let archive = local.get_archive()?;
-        // Replace-all semantics: the backend diffs against what the project
-        // already holds and deletes rows absent locally.
-        let remote = SupabaseStorage::new(sb)?;
-        remote.set(&items)?;
-        remote.set_archive(&archive)?;
-        println!(
-            "{}",
-            format!(
-                "Migrated {} items and {} archived items to Supabase ({}).",
-                items.len(),
-                archive.len(),
-                sb.url
-            )
-            .green()
-            .bold()
-        );
-        return Ok(());
-    }
+    // Migrate targets the configured remote even while sync is disabled, so
+    // data can be pushed before switching over.
+    let server_url = match &config.sync.remote {
+        Remote::Server(server) => &server.server_url,
+        Remote::Supabase(sb) => {
+            let resolved_dir = resolve_taskbook_directory(taskbook_dir.as_deref())?;
+            let local = LocalStorage::new(&resolved_dir)?;
+            let items = local.get()?;
+            let archive = local.get_archive()?;
+            // Replace-all semantics: the backend diffs against what the project
+            // already holds and deletes rows absent locally.
+            let remote = SupabaseStorage::new(sb)?;
+            remote.set(&items)?;
+            remote.set_archive(&archive)?;
+            println!(
+                "{}",
+                format!(
+                    "Migrated {} items and {} archived items to Supabase ({}).",
+                    items.len(),
+                    archive.len(),
+                    sb.url
+                )
+                .green()
+                .bold()
+            );
+            return Ok(());
+        }
+    };
 
     let encryption_key = creds.encryption_key_bytes()?;
     let engine = base64::engine::general_purpose::STANDARD;
@@ -175,7 +180,7 @@ pub fn migrate(taskbook_dir: Option<PathBuf>) -> Result<()> {
     let archive = local.get_archive()?;
 
     // Encrypt and upload items
-    let client = ApiClient::new(&config.sync.server_url, Some(&creds.token));
+    let client = ApiClient::new(server_url, Some(creds.server_token()?));
 
     let mut encrypted_items = std::collections::HashMap::new();
     for (key, item) in &items {

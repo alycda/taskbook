@@ -23,7 +23,7 @@ impl RemoteStorage {
         })?;
 
         let encryption_key = creds.encryption_key_bytes()?;
-        let client = ApiClient::new(server_url, Some(&creds.token));
+        let client = ApiClient::new(server_url, Some(creds.server_token()?));
 
         Ok(Self {
             client,

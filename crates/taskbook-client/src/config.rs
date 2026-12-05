@@ -194,60 +194,106 @@ impl SortMethod {
     }
 }
 
-/// Which remote backend `sync.enabled = true` talks to.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SyncBackend {
-    /// The bundled `tb-server` (axum HTTP API + SSE).
-    #[default]
-    Server,
-    /// A Supabase project (PostgREST + Supabase Auth + Realtime).
-    Supabase,
+/// tb-server settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfig {
+    #[serde(default = "default_server_url")]
+    pub server_url: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            server_url: default_server_url(),
+        }
+    }
 }
 
 /// Supabase project coordinates. Neither value is secret: the anon key is a
 /// public client key; access control is enforced by RLS on the `items` table.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SupabaseConfig {
     /// Project URL, e.g. `https://<ref>.supabase.co`.
-    #[serde(default)]
     pub url: String,
     /// Project anon (publishable) key, sent as the `apikey` header.
-    #[serde(default)]
     pub anon_key: String,
 }
 
-/// Sync configuration for remote server
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// The remote a sync-enabled taskbook talks to. Each variant carries only its
+/// own settings, so "backend X without X's settings" cannot be represented.
+/// Adding a backend means adding a variant; every dispatch site is an
+/// exhaustive `match`, so the compiler lists what still needs handling.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "backend", rename_all = "lowercase")]
+pub enum Remote {
+    /// The bundled `tb-server` (axum HTTP API + SSE).
+    Server(ServerConfig),
+    /// A Supabase project (PostgREST + Supabase Auth + Realtime).
+    Supabase(SupabaseConfig),
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Remote::Server(ServerConfig::default())
+    }
+}
+
+/// Sync configuration.
+///
+/// On disk the remote's fields sit flat next to `enabled`:
+///
+/// ```json
+/// "sync": { "enabled": true, "backend": "supabase", "url": "...", "anonKey": "..." }
+/// "sync": { "enabled": true, "backend": "server", "serverUrl": "http://..." }
+/// ```
+///
+/// `enabled` is kept apart from the remote so `tb --logout` can switch sync
+/// off without forgetting which project or server was configured.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct SyncConfig {
-    #[serde(default)]
     pub enabled: bool,
+    #[serde(flatten)]
+    pub remote: Remote,
+}
 
-    #[serde(default)]
-    pub backend: SyncBackend,
+impl<'de> Deserialize<'de> for SyncConfig {
+    /// Accepts, besides the current shape:
+    /// - pre-Supabase configs, `{enabled, serverUrl}` with no `backend` tag,
+    ///   which mean tb-server;
+    /// - the interim shape `{backend: "supabase", supabase: {url, anonKey}}`
+    ///   written by the first Supabase revision (never released).
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::Value;
 
-    #[serde(default = "default_server_url")]
-    pub server_url: String,
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            enabled: bool,
+            #[serde(flatten)]
+            rest: serde_json::Map<String, Value>,
+        }
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supabase: Option<SupabaseConfig>,
+        let Raw { enabled, mut rest } = Raw::deserialize(d)?;
+        if !rest.contains_key("backend") {
+            rest.insert("backend".into(), Value::from("server"));
+        }
+        if rest.get("backend").and_then(Value::as_str) == Some("supabase")
+            && !rest.contains_key("url")
+        {
+            if let Some(Value::Object(nested)) = rest.remove("supabase") {
+                rest.extend(nested);
+            }
+        }
+        let remote = Remote::deserialize(Value::Object(rest)).map_err(D::Error::custom)?;
+        Ok(SyncConfig { enabled, remote })
+    }
 }
 
 fn default_server_url() -> String {
     "http://localhost:8080".to_string()
-}
-
-impl Default for SyncConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            backend: SyncBackend::default(),
-            server_url: default_server_url(),
-            supabase: None,
-        }
-    }
 }
 
 /// Configuration settings for taskbook
@@ -420,26 +466,27 @@ impl Config {
 
     /// Enable sync with the given server URL and save
     pub fn enable_sync(&mut self, server_url: &str) -> Result<()> {
-        self.sync.enabled = true;
-        self.sync.backend = SyncBackend::Server;
-        self.sync.server_url = server_url.to_string();
-        self.save()
+        self.enable_remote(Remote::Server(ServerConfig {
+            server_url: server_url.to_string(),
+        }))
     }
 
     /// Enable sync against a Supabase project and save
     pub fn enable_supabase_sync(&mut self, supabase: SupabaseConfig) -> Result<()> {
-        self.sync.enabled = true;
-        self.sync.backend = SyncBackend::Supabase;
-        self.sync.supabase = Some(supabase);
+        self.enable_remote(Remote::Supabase(supabase))
+    }
+
+    fn enable_remote(&mut self, remote: Remote) -> Result<()> {
+        self.sync = SyncConfig {
+            enabled: true,
+            remote,
+        };
         self.save()
     }
 
-    /// The Supabase project config, when sync is enabled with the Supabase backend.
-    pub fn supabase_sync(&self) -> Option<&SupabaseConfig> {
-        match (self.sync.enabled, self.sync.backend) {
-            (true, SyncBackend::Supabase) => self.sync.supabase.as_ref(),
-            _ => None,
-        }
+    /// The remote to use, or `None` when sync is disabled (local storage).
+    pub fn active_remote(&self) -> Option<&Remote> {
+        self.sync.enabled.then_some(&self.sync.remote)
     }
 
     /// Disable sync and save
@@ -481,23 +528,97 @@ mod tests {
         let config: Config = serde_json::from_str(json).unwrap();
         assert_eq!(config.default_view, ViewMode::Board);
         // Pre-Supabase configs keep the server backend.
-        assert_eq!(config.sync.backend, SyncBackend::Server);
-        assert!(config.supabase_sync().is_none());
+        assert_eq!(
+            config.sync.remote,
+            Remote::Server(ServerConfig {
+                server_url: "http://localhost:8080".into()
+            })
+        );
+        assert!(config.active_remote().is_none());
+    }
+
+    fn sync_from(json: &str) -> SyncConfig {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn legacy_sync_without_backend_tag_is_server() {
+        let s = sync_from(r#"{ "enabled": true, "serverUrl": "https://tb.example" }"#);
+        assert!(s.enabled);
+        assert_eq!(
+            s.remote,
+            Remote::Server(ServerConfig {
+                server_url: "https://tb.example".into()
+            })
+        );
+        // Missing everything: disabled, default server.
+        assert_eq!(sync_from("{}"), SyncConfig::default());
     }
 
     #[test]
     fn supabase_sync_config_deserializes() {
         let json = r#"{
-            "sync": {
-                "enabled": true,
-                "backend": "supabase",
-                "supabase": { "url": "https://abc.supabase.co", "anonKey": "anon" }
-            }
+            "sync": { "enabled": true, "backend": "supabase",
+                      "url": "https://abc.supabase.co", "anonKey": "anon" }
         }"#;
         let config: Config = serde_json::from_str(json).unwrap();
-        let sb = config.supabase_sync().expect("supabase backend active");
-        assert_eq!(sb.url, "https://abc.supabase.co");
-        assert_eq!(sb.anon_key, "anon");
+        match config.active_remote() {
+            Some(Remote::Supabase(sb)) => {
+                assert_eq!(sb.url, "https://abc.supabase.co");
+                assert_eq!(sb.anon_key, "anon");
+            }
+            other => panic!("expected supabase, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interim_nested_supabase_shape_still_loads() {
+        let s = sync_from(
+            r#"{ "enabled": true, "backend": "supabase", "serverUrl": "http://localhost:8080",
+                 "supabase": { "url": "https://abc.supabase.co", "anonKey": "anon" } }"#,
+        );
+        assert_eq!(
+            s.remote,
+            Remote::Supabase(SupabaseConfig {
+                url: "https://abc.supabase.co".into(),
+                anon_key: "anon".into()
+            })
+        );
+    }
+
+    #[test]
+    fn supabase_without_project_settings_is_rejected() {
+        let err =
+            serde_json::from_str::<SyncConfig>(r#"{ "enabled": true, "backend": "supabase" }"#)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("url"), "{err}");
+        let err = serde_json::from_str::<SyncConfig>(r#"{ "backend": "ditto" }"#).unwrap_err();
+        assert!(err.to_string().contains("ditto"), "{err}");
+    }
+
+    #[test]
+    fn sync_config_round_trips_flat() {
+        let s = SyncConfig {
+            enabled: true,
+            remote: Remote::Supabase(SupabaseConfig {
+                url: "https://abc.supabase.co".into(),
+                anon_key: "anon".into(),
+            }),
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"enabled": true, "backend": "supabase",
+                               "url": "https://abc.supabase.co", "anonKey": "anon"})
+        );
+        assert_eq!(serde_json::from_value::<SyncConfig>(v).unwrap(), s);
+
+        let server = SyncConfig::default();
+        assert_eq!(
+            serde_json::to_value(&server).unwrap(),
+            serde_json::json!({"enabled": false, "backend": "server", "serverUrl": "http://localhost:8080"})
+        );
     }
 
     #[test]

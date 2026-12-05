@@ -8,7 +8,7 @@ mod theme;
 mod ui;
 pub mod widgets;
 
-use crate::config::Config;
+use crate::config::{Config, Remote};
 use crate::credentials::Credentials;
 use crate::error::{Result, TaskbookError};
 pub use app::{App, ViewMode};
@@ -180,17 +180,22 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()> 
 
 /// Create the appropriate event handler based on sync configuration.
 fn create_event_handler(config: &Config) -> event::EventHandler {
-    if let Some(sb) = config.supabase_sync() {
-        // Without realtime the TUI still works; it just won't see remote
-        // edits until the next local action refreshes.
-        if let Ok(handler) = event::EventHandler::new_with_supabase(250, sb) {
-            return handler;
+    match config.active_remote() {
+        None => {}
+        Some(Remote::Supabase(sb)) => {
+            // Without realtime the TUI still works; it just won't see remote
+            // edits until the next local action refreshes.
+            if let Ok(handler) = event::EventHandler::new_with_supabase(250, sb) {
+                return handler;
+            }
         }
-        return event::EventHandler::new(250);
-    }
-    if config.sync.enabled {
-        if let Ok(Some(creds)) = Credentials::load() {
-            return event::EventHandler::new_with_sse(250, creds.server_url, creds.token);
+        Some(Remote::Server(_)) => {
+            if let Ok(Some(creds)) = Credentials::load() {
+                if let Ok(token) = creds.server_token() {
+                    let token = token.to_string();
+                    return event::EventHandler::new_with_sse(250, creds.server_url, token);
+                }
+            }
         }
     }
     event::EventHandler::new(250)

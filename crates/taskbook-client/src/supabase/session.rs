@@ -17,7 +17,7 @@ use fs2::FileExt;
 
 use super::auth::{AuthClient, AuthSession};
 use crate::config::SupabaseConfig;
-use crate::credentials::Credentials;
+use crate::credentials::{Credentials, Session, SupabaseSession};
 use crate::error::{Result, TaskbookError};
 
 /// Refresh this many seconds before the access token's `exp`.
@@ -35,12 +35,12 @@ impl Tokens {
         self.expires_at - now > REFRESH_MARGIN_SECS
     }
 
-    fn from_credentials(c: &Credentials) -> Option<Self> {
-        Some(Self {
-            access_token: c.token.clone(),
-            refresh_token: c.refresh_token.clone()?,
-            expires_at: c.expires_at.unwrap_or(0),
-        })
+    fn from_session(s: &SupabaseSession) -> Self {
+        Self {
+            access_token: s.token.clone(),
+            refresh_token: s.refresh_token.clone(),
+            expires_at: s.expires_at,
+        }
     }
 }
 
@@ -59,22 +59,22 @@ pub(crate) enum RefreshPlan {
 /// carrying that token is never adopted even if its `expires_at` looks fresh.
 pub(crate) fn plan_refresh(
     mem: &Tokens,
-    disk: Option<&Tokens>,
+    disk: &Tokens,
     now: i64,
     rejected: Option<&str>,
 ) -> RefreshPlan {
     let usable = |t: &Tokens| t.is_fresh(now) && rejected != Some(t.access_token.as_str());
-    match disk {
-        Some(d) if d.refresh_token != mem.refresh_token => {
-            // Rotated elsewhere: our in-memory refresh token is spent.
-            if usable(d) {
-                RefreshPlan::Adopt(d.clone())
-            } else {
-                RefreshPlan::Refresh(d.refresh_token.clone())
-            }
+    if disk.refresh_token != mem.refresh_token {
+        // Rotated elsewhere: our in-memory refresh token is spent.
+        if usable(disk) {
+            RefreshPlan::Adopt(disk.clone())
+        } else {
+            RefreshPlan::Refresh(disk.refresh_token.clone())
         }
-        _ if usable(mem) => RefreshPlan::Adopt(mem.clone()),
-        _ => RefreshPlan::Refresh(mem.refresh_token.clone()),
+    } else if usable(mem) {
+        RefreshPlan::Adopt(mem.clone())
+    } else {
+        RefreshPlan::Refresh(mem.refresh_token.clone())
     }
 }
 
@@ -90,18 +90,11 @@ impl SessionManager {
         let creds = Credentials::load()?.ok_or_else(|| {
             TaskbookError::Auth("not logged in — run `tb --login --supabase-url ...` first".into())
         })?;
-        let user_id = creds.user_id.clone().ok_or_else(|| {
-            TaskbookError::Auth(
-                "saved credentials are not a Supabase session — run `tb --login`".into(),
-            )
-        })?;
-        let tokens = Tokens::from_credentials(&creds).ok_or_else(|| {
-            TaskbookError::Auth("saved credentials have no refresh token — run `tb --login`".into())
-        })?;
+        let session = creds.supabase_session()?;
         Ok(Self {
             auth: AuthClient::new(&cfg.url, &cfg.anon_key),
-            user_id,
-            tokens: Mutex::new(tokens),
+            user_id: session.user_id.clone(),
+            tokens: Mutex::new(Tokens::from_session(session)),
         })
     }
 
@@ -128,16 +121,35 @@ impl SessionManager {
     fn refresh(&self, rejected: Option<&str>) -> Result<String> {
         let _lock = lock_credentials()?;
         let disk_creds = Credentials::load()?;
-        let disk = disk_creds.as_ref().and_then(Tokens::from_credentials);
+        // The file must still hold this user's Supabase session. If
+        // `tb --logout` deleted it or another login replaced it, stop before
+        // spending a refresh token: the result could not be persisted, and
+        // must not resurrect or clobber the other process's state.
+        let Some(mut disk_creds) = disk_creds else {
+            return Err(TaskbookError::Auth("logged out in another process".into()));
+        };
+        let disk = match &disk_creds.session {
+            Session::Supabase(s) if s.user_id == self.user_id => Tokens::from_session(s),
+            _ => {
+                return Err(TaskbookError::Auth(
+                    "credentials were replaced by another login — restart tb".into(),
+                ))
+            }
+        };
 
         let mut mem = self.lock_tokens();
-        let plan = plan_refresh(&mem, disk.as_ref(), now(), rejected);
+        let plan = plan_refresh(&mem, &disk, now(), rejected);
         let next = match plan {
             RefreshPlan::Adopt(t) => t,
             RefreshPlan::Refresh(rt) => {
                 let session = self.auth.refresh(&rt)?;
                 let t = tokens_from_session(&session);
-                persist(disk_creds, &t)?;
+                if let Session::Supabase(s) = &mut disk_creds.session {
+                    s.token = t.access_token.clone();
+                    s.refresh_token = t.refresh_token.clone();
+                    s.expires_at = t.expires_at;
+                }
+                disk_creds.save()?;
                 t
             }
         };
@@ -160,11 +172,13 @@ pub fn credentials_for(
 ) -> Credentials {
     Credentials {
         server_url: project_url.to_string(),
-        token: session.access_token.clone(),
         encryption_key,
-        refresh_token: Some(session.refresh_token.clone()),
-        expires_at: Some(session.expiry(now())),
-        user_id: Some(session.user.id.clone()),
+        session: Session::Supabase(SupabaseSession {
+            token: session.access_token.clone(),
+            refresh_token: session.refresh_token.clone(),
+            expires_at: session.expiry(now()),
+            user_id: session.user.id.clone(),
+        }),
     }
 }
 
@@ -174,18 +188,6 @@ fn tokens_from_session(s: &AuthSession) -> Tokens {
         refresh_token: s.refresh_token.clone(),
         expires_at: s.expiry(now()),
     }
-}
-
-fn persist(disk: Option<Credentials>, t: &Tokens) -> Result<()> {
-    // The file must exist (we loaded from it at startup); if it was deleted
-    // by `tb --logout` meanwhile, don't resurrect the session.
-    let Some(mut creds) = disk else {
-        return Err(TaskbookError::Auth("logged out in another process".into()));
-    };
-    creds.token = t.access_token.clone();
-    creds.refresh_token = Some(t.refresh_token.clone());
-    creds.expires_at = Some(t.expires_at);
-    creds.save()
 }
 
 /// Exclusive advisory lock serializing refreshes across `tb` processes.
@@ -218,7 +220,7 @@ mod tests {
     #[test]
     fn refreshes_own_token_when_disk_unchanged() {
         let mem = t("a1", "r1", 100);
-        let plan = plan_refresh(&mem, Some(&mem.clone()), 90, None);
+        let plan = plan_refresh(&mem, &mem.clone(), 90, None);
         assert_eq!(plan, RefreshPlan::Refresh("r1".into()));
     }
 
@@ -227,7 +229,7 @@ mod tests {
         let mem = t("a1", "r1", 100);
         let disk = t("a2", "r2", 5000);
         assert_eq!(
-            plan_refresh(&mem, Some(&disk), 90, None),
+            plan_refresh(&mem, &disk, 90, None),
             RefreshPlan::Adopt(disk)
         );
     }
@@ -239,7 +241,7 @@ mod tests {
         let mem = t("a1", "r1", 100);
         let disk = t("a2", "r2", 120);
         assert_eq!(
-            plan_refresh(&mem, Some(&disk), 110, None),
+            plan_refresh(&mem, &disk, 110, None),
             RefreshPlan::Refresh("r2".into())
         );
     }
@@ -248,13 +250,13 @@ mod tests {
     fn rejected_token_is_not_adopted_even_if_unexpired() {
         let mem = t("a1", "r1", 5000);
         assert_eq!(
-            plan_refresh(&mem, Some(&mem.clone()), 90, Some("a1")),
+            plan_refresh(&mem, &mem.clone(), 90, Some("a1")),
             RefreshPlan::Refresh("r1".into())
         );
         // ...but a different token rotated in by another process is fine.
         let disk = t("a2", "r2", 5000);
         assert_eq!(
-            plan_refresh(&mem, Some(&disk), 90, Some("a1")),
+            plan_refresh(&mem, &disk, 90, Some("a1")),
             RefreshPlan::Adopt(disk)
         );
     }
@@ -265,7 +267,7 @@ mod tests {
         // the memory already updated by the first and adopts it.
         let mem = t("a2", "r2", 5000);
         assert_eq!(
-            plan_refresh(&mem, Some(&mem.clone()), 90, None),
+            plan_refresh(&mem, &mem.clone(), 90, None),
             RefreshPlan::Adopt(mem)
         );
     }

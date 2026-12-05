@@ -37,9 +37,16 @@ The resulting config:
 "sync": {
   "enabled": true,
   "backend": "supabase",
-  "supabase": { "url": "https://<ref>.supabase.co", "anonKey": "<anon key>" }
+  "url": "https://<ref>.supabase.co",
+  "anonKey": "<anon key>"
 }
 ```
+
+`backend` selects the variant: `"server"` (the default, and what a config
+without `backend` means) or `"supabase"`. The project settings are required
+for `"supabase"`. A config missing them fails to load instead of failing on
+first sync. `tb --logout` sets `enabled` to `false` and keeps the rest, so a
+later `--login` or `--migrate` reuses the project.
 
 `tb --status`, `tb --logout` (revokes this device's refresh token) and the
 MCP server all work with this backend.

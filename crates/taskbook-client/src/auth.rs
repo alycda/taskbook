@@ -4,8 +4,8 @@ use base64::Engine;
 use colored::Colorize;
 
 use crate::api_client::{ApiClient, LoginRequest, RegisterRequest};
-use crate::config::{Config, SupabaseConfig, SyncBackend};
-use crate::credentials::Credentials;
+use crate::config::{Config, Remote, SupabaseConfig};
+use crate::credentials::{Credentials, ServerSession, Session};
 use crate::error::{Result, TaskbookError};
 use crate::supabase::auth::{AuthClient, SignupOutcome};
 use crate::supabase::session::credentials_for;
@@ -79,11 +79,8 @@ pub fn register(
     // Save credentials
     let creds = Credentials {
         server_url: server.clone(),
-        token: resp.token,
         encryption_key: key_b64.clone(),
-        refresh_token: None,
-        expires_at: None,
-        user_id: None,
+        session: Session::Server(ServerSession { token: resp.token }),
     };
     creds.save()?;
 
@@ -145,11 +142,8 @@ pub fn login(
 
     let creds = Credentials {
         server_url: server.clone(),
-        token: resp.token,
         encryption_key: key,
-        refresh_token: None,
-        expires_at: None,
-        user_id: None,
+        session: Session::Server(ServerSession { token: resp.token }),
     };
     creds.save()?;
 
@@ -169,12 +163,15 @@ pub fn logout() -> Result<()> {
     let config = Config::load_or_default();
     if let Some(creds) = Credentials::load()? {
         // Best-effort server-side session revocation
-        match (&config.sync.supabase, &creds.user_id) {
-            (Some(sb), Some(_)) => {
-                let _ = AuthClient::new(&sb.url, &sb.anon_key).logout(&creds.token);
+        match (&creds.session, &config.sync.remote) {
+            (Session::Supabase(session), Remote::Supabase(sb)) => {
+                let _ = AuthClient::new(&sb.url, &sb.anon_key).logout(&session.token);
             }
-            _ => {
-                let _ = ApiClient::new(&creds.server_url, Some(&creds.token)).logout();
+            // A Supabase session without its project config can't be revoked
+            // (no anon key); deleting the file below is all we can do.
+            (Session::Supabase(_), Remote::Server(_)) => {}
+            (Session::Server(session), _) => {
+                let _ = ApiClient::new(&creds.server_url, Some(&session.token)).logout();
             }
         }
     }
@@ -194,76 +191,85 @@ pub fn logout() -> Result<()> {
 /// Show current sync status.
 pub fn status() -> Result<()> {
     let config = Config::load_or_default();
-
-    if let Some(sb) = config.supabase_sync() {
-        println!("Mode:   {}", "supabase".green().bold());
-        println!("Project: {}", sb.url);
-        if Credentials::load()?.is_some() {
-            println!("Credentials: {}", "saved".green());
-            // Go through the session manager so an expired access token is
-            // refreshed (and persisted) instead of reported as invalid.
-            let result = crate::supabase::session::SessionManager::from_credentials(sb)
-                .and_then(|s| s.access_token())
-                .and_then(|t| AuthClient::new(&sb.url, &sb.anon_key).get_user(&t));
-            match result {
-                Ok(user) => {
-                    println!("Session:     {}", "valid".green());
-                    let username = user.user_metadata.get("username").and_then(|u| u.as_str());
-                    println!(
-                        "Logged in as: {}{}",
-                        user.email.as_deref().unwrap_or(&user.id),
-                        username.map(|u| format!(" ({u})")).unwrap_or_default()
-                    );
-                }
-                Err(e) => {
-                    println!("Session:     {}", "invalid".red());
-                    println!("Error:       {}", e);
-                }
-            }
-        } else {
-            println!("Credentials: {}", "none".dimmed());
-        }
-        return Ok(());
+    match config.active_remote() {
+        None => status_local(),
+        Some(Remote::Server(server)) => status_server(&server.server_url),
+        Some(Remote::Supabase(sb)) => status_supabase(sb),
     }
+}
 
-    if config.sync.enabled {
-        println!("Mode:   {}", "remote".green().bold());
-        println!("Server: {}", config.sync.server_url);
-    } else {
-        println!("Mode:   {}", "local".yellow().bold());
-    }
-
+fn status_local() -> Result<()> {
+    println!("Mode:   {}", "local".yellow().bold());
     match Credentials::load()? {
         Some(creds) => {
             println!("Credentials: {}", "saved".green());
             println!("Server URL:  {}", creds.server_url);
-
-            if config.sync.enabled {
-                let client = ApiClient::new(&creds.server_url, Some(&creds.token));
-                match client.get_me() {
-                    Ok(me) => {
-                        println!("Session:     {}", "valid".green());
-                        println!("Logged in as: {} ({})", me.username, me.email);
-                    }
-                    Err(e) => {
-                        println!("Session:     {}", "invalid".red());
-                        println!("Error:       {}", e);
-                    }
-                }
-            }
         }
-        None => {
-            println!("Credentials: {}", "none".dimmed());
+        None => println!("Credentials: {}", "none".dimmed()),
+    }
+    Ok(())
+}
+
+fn status_server(server_url: &str) -> Result<()> {
+    println!("Mode:   {}", "remote".green().bold());
+    println!("Server: {}", server_url);
+    let Some(creds) = Credentials::load()? else {
+        println!("Credentials: {}", "none".dimmed());
+        return Ok(());
+    };
+    println!("Credentials: {}", "saved".green());
+    println!("Server URL:  {}", creds.server_url);
+    let result = creds
+        .server_token()
+        .and_then(|token| ApiClient::new(&creds.server_url, Some(token)).get_me());
+    match result {
+        Ok(me) => {
+            println!("Session:     {}", "valid".green());
+            println!("Logged in as: {} ({})", me.username, me.email);
+        }
+        Err(e) => {
+            println!("Session:     {}", "invalid".red());
+            println!("Error:       {}", e);
         }
     }
+    Ok(())
+}
 
+fn status_supabase(sb: &SupabaseConfig) -> Result<()> {
+    println!("Mode:   {}", "supabase".green().bold());
+    println!("Project: {}", sb.url);
+    if Credentials::load()?.is_none() {
+        println!("Credentials: {}", "none".dimmed());
+        return Ok(());
+    }
+    println!("Credentials: {}", "saved".green());
+    // Go through the session manager so an expired access token is
+    // refreshed (and persisted) instead of reported as invalid.
+    let result = crate::supabase::session::SessionManager::from_credentials(sb)
+        .and_then(|s| s.access_token())
+        .and_then(|t| AuthClient::new(&sb.url, &sb.anon_key).get_user(&t));
+    match result {
+        Ok(user) => {
+            println!("Session:     {}", "valid".green());
+            let username = user.user_metadata.get("username").and_then(|u| u.as_str());
+            println!(
+                "Logged in as: {}{}",
+                user.email.as_deref().unwrap_or(&user.id),
+                username.map(|u| format!(" ({u})")).unwrap_or_default()
+            );
+        }
+        Err(e) => {
+            println!("Session:     {}", "invalid".red());
+            println!("Error:       {}", e);
+        }
+    }
     Ok(())
 }
 
 /// Resolve whether register/login targets Supabase, and with which project.
 ///
 /// `--supabase-url` selects Supabase explicitly; `--server` selects tb-server.
-/// With neither, an existing `sync.backend = "supabase"` config is reused.
+/// With neither, a saved Supabase remote is reused (even if sync is disabled).
 /// The anon key comes from `--anon-key`, then the config, then a prompt.
 pub fn supabase_target(
     server: Option<&str>,
@@ -271,19 +277,22 @@ pub fn supabase_target(
     anon_key: Option<&str>,
 ) -> Option<SupabaseConfig> {
     let config = Config::load_or_default();
-    let saved = config.sync.supabase.clone().unwrap_or_default();
-    let url = match (supabase_url, server) {
-        (Some(u), _) => u.to_string(),
-        (None, Some(_)) => return None,
-        (None, None) if config.sync.backend == SyncBackend::Supabase && !saved.url.is_empty() => {
-            saved.url.clone()
-        }
-        (None, None) => return None,
+    let saved = match &config.sync.remote {
+        Remote::Supabase(sb) => Some(sb),
+        Remote::Server(_) => None,
+    };
+    let url = match (supabase_url, server, saved) {
+        (Some(u), _, _) => u.to_string(),
+        (None, Some(_), _) => return None,
+        (None, None, Some(sb)) => sb.url.clone(),
+        (None, None, None) => return None,
     };
     let anon_key = anon_key
         .map(str::to_string)
         .or_else(|| {
-            (!saved.anon_key.is_empty() && saved.url == url).then(|| saved.anon_key.clone())
+            saved
+                .filter(|sb| sb.url == url)
+                .map(|sb| sb.anon_key.clone())
         })
         .unwrap_or_default();
     Some(SupabaseConfig { url, anon_key })

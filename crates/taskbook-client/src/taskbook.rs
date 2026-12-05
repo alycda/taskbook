@@ -3,7 +3,7 @@ use std::path::Path;
 
 use arboard::Clipboard;
 
-use crate::config::Config;
+use crate::config::{Config, Remote};
 use crate::directory::resolve_taskbook_directory;
 use crate::editor;
 use crate::error::{Result, TaskbookError};
@@ -31,19 +31,13 @@ impl Taskbook {
     pub fn new(taskbook_dir: Option<&Path>) -> Result<Self> {
         let config = Config::load_or_default();
 
-        let storage: Box<dyn StorageBackend> = if let Some(sb) = config.supabase_sync() {
-            Box::new(SupabaseStorage::new(sb)?)
-        } else if config.sync.enabled {
-            if config.sync.backend == crate::config::SyncBackend::Supabase {
-                return Err(TaskbookError::General(format!(
-                    "sync.backend is \"supabase\" but sync.supabase is missing in {}",
-                    Config::config_file_path().display()
-                )));
+        let storage: Box<dyn StorageBackend> = match config.active_remote() {
+            None => {
+                let resolved_dir = resolve_taskbook_directory(taskbook_dir)?;
+                Box::new(LocalStorage::new(&resolved_dir)?)
             }
-            Box::new(RemoteStorage::new(&config.sync.server_url)?)
-        } else {
-            let resolved_dir = resolve_taskbook_directory(taskbook_dir)?;
-            Box::new(LocalStorage::new(&resolved_dir)?)
+            Some(Remote::Server(server)) => Box::new(RemoteStorage::new(&server.server_url)?),
+            Some(Remote::Supabase(sb)) => Box::new(SupabaseStorage::new(sb)?),
         };
 
         let render = Render::new(config);

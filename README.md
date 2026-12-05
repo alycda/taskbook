@@ -141,6 +141,7 @@ Configuration is stored in `~/.config/taskbook/taskbook.json` (honoring `$XDG_CO
   "theme": "catppuccin-macchiato",
   "sync": {
     "enabled": false,
+    "backend": "server",
     "serverUrl": "http://localhost:8080"
   }
 }

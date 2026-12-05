@@ -167,7 +167,9 @@ Configuration for server sync. This is typically managed automatically by the `-
 | Field | Type | Description |
 |-------|------|-------------|
 | `enabled` | `boolean` | Whether sync is active |
-| `serverUrl` | `string` | URL of the sync server |
+| `backend` | `"server"` \| `"supabase"` | Which remote to use. Omitted means `"server"` |
+| `serverUrl` | `string` | URL of the sync server (`backend: "server"`) |
+| `url`, `anonKey` | `string` | Supabase project URL and anon key (`backend: "supabase"`, both required). See [Supabase Backend](supabase.md) |
 
 When `enabled` is `true`, all task operations are synced to the server. The client stores encrypted data locally as a cache and syncs with the server on each operation.
 
